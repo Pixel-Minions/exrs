@@ -2,14 +2,10 @@
 // scanline buffer the rest of the crate uses, the per-channel byte runs, the
 // planar byte planes of the UNKNOWN/RLE sections, and back again.
 
-use half::{f16, slice::HalfFloatSliceExt};
-use lebe::io::WriteEndian;
-
-use super::{ChannelInfo, CompressorScheme};
+use super::{ChannelInfo, CompressorScheme, LineSamples};
 use crate::{
-    compression::ByteVec,
     error::{Error, Result},
-    meta::attribute::{ChannelList, IntegerBounds, SampleType},
+    meta::attribute::{ChannelList, IntegerBounds},
 };
 
 pub(super) fn split_scanline_channels(
@@ -114,37 +110,51 @@ pub(super) fn u16s_to_le_bytes(values: &[u16]) -> Vec<u8> {
     out
 }
 
-/// Split a planar buffer into one byte run per channel of the given scheme,
-/// in channel order (mirrors "DwaCompressor_setupChannelData"s running
-/// per-scheme cursor). Other schemes get an empty vec.
-pub(super) fn split_planar_channels(
+/// The part of a planar section that holds each channel of the given scheme, in
+/// channel order (mirrors "DwaCompressor_setupChannelData"s running per-scheme
+/// cursor). Other schemes get an empty slice.
+pub(super) fn split_planar_channels<'p>(
     infos: &[ChannelInfo],
     scheme: CompressorScheme,
-    planar: &[u8],
-) -> Result<Vec<Vec<u8>>> {
-    let mut per_channel = vec![vec![]; infos.len()];
-    let mut cursor = 0;
+    planar: &'p [u8],
+) -> Result<Vec<&'p [u8]>> {
+    let mut rest = planar;
 
-    for (channel_bytes, info) in per_channel.iter_mut().zip(infos) {
-        if info.scheme != scheme {
-            continue;
+    infos
+        .iter()
+        .map(|info| {
+            if info.scheme != scheme {
+                return Ok(&[][..]);
+            }
+            let length = info.width * info.height * info.bytes_per_sample;
+            if length > rest.len() {
+                return Err(Error::invalid("truncated DWA channel data"));
+            }
+            let (channel, remaining) = rest.split_at(length);
+            rest = remaining;
+            Ok(channel)
+        })
+        .collect()
+}
+
+/// Line `y` of each byte plane of a channel of the RLE section, lowest byte
+/// first. Planes past the bytes of a sample are empty.
+pub(super) fn byte_plane_line<'p>(planar: &'p [u8], info: &ChannelInfo, y: usize) -> [&'p [u8]; 4] {
+    let samples = info.width * info.height;
+    std::array::from_fn(|byte| {
+        if byte < info.bytes_per_sample {
+            &planar[byte * samples + y * info.width..][..info.width]
+        } else {
+            &[]
         }
-        let length = info.width * info.height * info.bytes_per_sample;
-        *channel_bytes = planar
-            .get(cursor..cursor + length)
-            .ok_or_else(|| Error::invalid("truncated DWA channel data"))?
-            .to_vec();
-        cursor += length;
-    }
-    Ok(per_channel)
+    })
 }
 
 /// Restore per-sample byte order from byte planes
-pub(super) fn interleave_byte_planes(planar: &[u8], bytes_per_sample: usize) -> Vec<u8> {
-    match bytes_per_sample {
-        2 => interleave_byte_planes_batched::<2>(planar),
-        4 => interleave_byte_planes_batched::<4>(planar),
-        _ => unreachable!("DWA samples must contain 2 or 4 bytes"),
+pub(super) fn interleave_byte_planes(planes: [&[u8]; 4], interleaved: &mut [u8]) {
+    match planes {
+        [a, b, [], []] => interleave_byte_planes_batched([a, b], interleaved),
+        planes => interleave_byte_planes_batched(planes, interleaved),
     }
 }
 
@@ -152,18 +162,23 @@ pub(super) fn interleave_byte_planes(planar: &[u8], bytes_per_sample: usize) -> 
     any(target_arch = "x86", target_arch = "x86_64"),
     multiversion::multiversion(targets("x86_64+avx2", "x86+avx2"))
 )]
-fn interleave_byte_planes_batched<const BYTES_PER_SAMPLE: usize>(planar: &[u8]) -> Vec<u8> {
+fn interleave_byte_planes_batched<const BYTES_PER_SAMPLE: usize>(
+    planes: [&[u8]; BYTES_PER_SAMPLE],
+    interleaved: &mut [u8],
+) {
     // Read 256 bits from each plane at a time. Fixed-size batches let LLVM
-    // vectorize the interleave, and appending them avoids zeroing the output.
+    // vectorize the interleave.
     const BATCH_SAMPLES: usize = 32;
-    assert_eq!(planar.len() % BYTES_PER_SAMPLE, 0, "incomplete DWA channel sample");
-    let sample_count = planar.len() / BYTES_PER_SAMPLE;
-    let mut planes: [_; BYTES_PER_SAMPLE] = std::array::from_fn(|byte| {
-        planar[byte * sample_count..(byte + 1) * sample_count].chunks_exact(BATCH_SAMPLES)
-    });
-    let mut interleaved = Vec::with_capacity(planar.len());
+    let sample_count = interleaved.len() / BYTES_PER_SAMPLE;
+    assert!(
+        interleaved.len() % BYTES_PER_SAMPLE == 0
+            && planes.iter().all(|plane| plane.len() == sample_count),
+        "incomplete DWA channel sample"
+    );
+    let mut planes = planes.map(|plane| plane.chunks_exact(BATCH_SAMPLES));
+    let mut batches = interleaved.chunks_exact_mut(BATCH_SAMPLES * BYTES_PER_SAMPLE);
 
-    for _ in 0..sample_count / BATCH_SAMPLES {
+    for out in &mut batches {
         // Fixed-size references eliminate bounds checks in the transpose.
         // Every plane has the same number of full batches, so both unwraps
         // succeed.
@@ -176,87 +191,53 @@ fn interleave_byte_planes_batched<const BYTES_PER_SAMPLE: usize>(planar: &[u8]) 
                 batch[sample][byte] = chunks[byte][sample];
             }
         }
-        interleaved.extend_from_slice(batch.as_flattened());
+        out.copy_from_slice(batch.as_flattened());
     }
 
-    // At most 31 samples remain; append each directly without another batch
-    // buffer.
-    for sample in 0..sample_count % BATCH_SAMPLES {
-        let bytes = planes.each_ref().map(|plane| plane.remainder()[sample]);
-        interleaved.extend_from_slice(&bytes);
+    // At most 31 samples remain.
+    let rest = batches.into_remainder().chunks_exact_mut(BYTES_PER_SAMPLE);
+    for (sample, out) in rest.enumerate() {
+        for (out, plane) in out.iter_mut().zip(&planes) {
+            *out = plane.remainder()[sample];
+        }
     }
-    interleaved
 }
 
-/// Interleave the per-channel decoded data into the scanline layout the
-/// rest of exrs expects: rows of "y" ascending, channels in list order
-/// within each row, samples little-endian.
-pub(super) fn write_scanlines(
+/// Where each line of each channel starts in the scanline layout the rest of
+/// exrs expects: rows of "y" ascending, channels in list order within each
+/// row. Also returns the byte size of the whole layout.
+pub(super) fn line_starts(
     channels: &ChannelList,
     infos: &[ChannelInfo],
     rectangle: IntegerBounds,
-    lossy_samples: &[Vec<f16>],
-    unknown_bytes: &[Vec<u8>],
-    rle_bytes: &[Vec<u8>],
-    expected_byte_size: usize,
-) -> Result<ByteVec> {
-    // Reassemble the per-channel decoded data into the scanline layout the
-    // rest of the crate expects: rows in ascending y, channels in list order.
-    let mut out = Vec::with_capacity(expected_byte_size);
+) -> (Vec<Vec<usize>>, usize) {
+    let mut starts: Vec<Vec<usize>> =
+        infos.iter().map(|info| Vec::with_capacity(info.height)).collect();
+    let mut size = 0;
 
     for y in rectangle.position.y()..rectangle.end().y() {
         for (index, channel) in channels.list.iter().enumerate() {
-            let sampling_y = channel.sampling.y().max(1) as i32;
-            if y % sampling_y != 0 {
-                continue;
-            }
-
-            let info = &infos[index];
-            let row = ((y - rectangle.position.y()) / sampling_y) as usize;
-
-            match info.scheme {
-                CompressorScheme::LossyDct => {
-                    let row_samples = &lossy_samples[index][row * info.width..][..info.width];
-                    match info.sample_type {
-                        SampleType::F16 => {
-                            out.write_as_little_endian(row_samples.reinterpret_cast())?;
-                        }
-                        SampleType::F32 => {
-                            // Batch half conversions without allocating a
-                            // temporary buffer for the entire scanline.
-                            let mut floats = [0.0f32; 64];
-                            for samples in row_samples.chunks(floats.len()) {
-                                let floats = &mut floats[..samples.len()];
-                                samples.convert_to_f32_slice(floats);
-                                out.write_as_little_endian(&*floats)?;
-                            }
-                        }
-                        // rejected before decoding
-                        SampleType::U32 => {
-                            return Err(Error::unsupported(
-                                "DWA lossy DCT compression of u32 channels",
-                            ));
-                        }
-                    }
-                }
-
-                CompressorScheme::Unknown | CompressorScheme::Rle => {
-                    let bytes = if info.scheme == CompressorScheme::Unknown {
-                        &unknown_bytes[index]
-                    } else {
-                        &rle_bytes[index]
-                    };
-                    let row_length = info.width * info.bytes_per_sample;
-                    out.extend_from_slice(&bytes[row * row_length..][..row_length]);
-                }
+            if y % channel.sampling.y().max(1) as i32 == 0 {
+                starts[index].push(size);
+                size += infos[index].width * infos[index].bytes_per_sample;
             }
         }
     }
 
-    if out.len() != expected_byte_size {
-        return Err(Error::invalid("DWA decoded size mismatch"));
+    (starts, size)
+}
+
+/// Write one decoded line as little-endian samples.
+pub(super) fn write_line(samples: LineSamples<'_>, out: &mut [u8]) {
+    match samples {
+        LineSamples::Half(samples) => {
+            for (out, sample) in out.chunks_exact_mut(2).zip(samples) {
+                out.copy_from_slice(&sample.to_le_bytes());
+            }
+        }
+        LineSamples::Bytes(bytes) => out.copy_from_slice(bytes),
+        LineSamples::BytePlanes(planes) => interleave_byte_planes(planes, out),
     }
-    Ok(out)
 }
 
 #[cfg(test)]
@@ -264,6 +245,7 @@ mod test {
     use rand::{Rng, SeedableRng};
 
     use super::*;
+    use crate::meta::attribute::SampleType;
 
     const SEED: [u8; 32] = [
         3, 128, 9, 44, 201, 17, 88, 6, 255, 61, 30, 11, 2, 121, 99, 1, 250, 77, 33, 7, 42, 13, 200,
@@ -297,7 +279,11 @@ mod test {
             for sample_count in [0usize, 1, 5, 31, 32, 33, 37, 63, 64, 65, 1024] {
                 let original = random_bytes(&mut random, sample_count * bytes_per_sample);
                 let planar = separate_byte_planes(&original, bytes_per_sample);
-                let interleaved = interleave_byte_planes(&planar, bytes_per_sample);
+                let planes = std::array::from_fn(|byte| {
+                    planar.get(byte * sample_count..(byte + 1) * sample_count).unwrap_or(&[])
+                });
+                let mut interleaved = vec![0u8; original.len()];
+                interleave_byte_planes(planes, &mut interleaved);
                 assert_eq!(interleaved, original);
             }
         }
@@ -341,13 +327,20 @@ mod test {
 
         let packed = pack_rle_channels(&infos, &channel_bytes);
         // Mirror `mod.rs::decompress`: split the planar buffer per channel,
-        // then interleave each channel's byte planes back to sample order.
+        // then interleave the byte planes of each line back to sample order.
         let planar_per_channel =
             split_planar_channels(&infos, CompressorScheme::Rle, &packed).unwrap();
         let decoded: Vec<Vec<u8>> = infos
             .iter()
             .zip(&planar_per_channel)
-            .map(|(info, planar)| interleave_byte_planes(planar, info.bytes_per_sample))
+            .map(|(info, planar)| {
+                let mut bytes = vec![0u8; planar.len()];
+                let lines = bytes.chunks_exact_mut(info.width * info.bytes_per_sample);
+                for (y, line) in lines.enumerate() {
+                    interleave_byte_planes(byte_plane_line(planar, info, y), line);
+                }
+                bytes
+            })
             .collect();
 
         assert_eq!(decoded, channel_bytes);

@@ -7,8 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 
 ## [Unreleased]
+### Added
+- `compression::dwa::decompress_lines` hands out each decoded line of a DWA chunk instead of assembling the chunk, for callers that write the samples somewhere else.
+
 ### Changed
 - Use compiler autovectorization for DWA transforms, replacing handwritten SIMD kernels with batch-level AVX2 runtime dispatch via `multiversion`.
+- DWA chunks decode straight into the output, eight lines at a time, instead of through a buffer per channel.
 
 
 ## [1.74.2] - 2026-07-10

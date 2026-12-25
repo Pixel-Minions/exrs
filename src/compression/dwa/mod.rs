@@ -7,9 +7,15 @@
 // sharing a prefix are additionally CSC'd (Y'CbCr). All LOSSY_DCT
 // channel groups of a chunk consume the same planar AC/DC streams.
 //
-// This module holds the two public entry points (`compress`/`decompress`) and
+// This module holds the public entry points (`compress`/`decompress`, and
+// `decompress_lines`, which hands the lines out instead of assembling them) and
 // the cross-cutting channel classification both directions share; each stage of
 // the pipeline lives in its own submodule.
+
+use half::{
+    f16,
+    slice::{HalfBitsSliceExt, HalfFloatSliceExt},
+};
 
 use crate::{
     compression::ByteVec,
@@ -31,8 +37,8 @@ pub mod discrete_cosine_transform;
 mod tests;
 
 use channel_layout::{
-    interleave_byte_planes, pack_rle_channels, pack_unknown_channels, split_planar_channels,
-    split_scanline_channels, u16s_to_le_bytes, write_scanlines,
+    byte_plane_line, line_starts, pack_rle_channels, pack_unknown_channels, split_planar_channels,
+    split_scanline_channels, u16s_to_le_bytes, write_line,
 };
 use channel_rules::{
     default_channel_rules, legacy_channel_rules, parse_channel_rules, write_relevant_channel_rules,
@@ -247,50 +253,208 @@ pub fn decompress(
         );
     }
 
-    let mut input = compressed_le.as_slice();
-    let header = DwaHeader::parse(&mut input)?;
-
-    let rules = if header.version < 2 {
-        legacy_channel_rules()
-    } else {
-        parse_channel_rules(&mut input)?
-    };
-
-    let (channel_infos, csc_groups) = classify_channels(channels, rectangle, &rules);
-
-    if channel_infos.iter().any(|info| {
-        info.scheme == CompressorScheme::LossyDct && info.sample_type == SampleType::U32
-    }) {
-        return Err(Error::unsupported("DWA lossy DCT compression of u32 channels"));
+    let chunk = Chunk::parse(channels, &compressed_le, rectangle)?;
+    let (starts, byte_size) = line_starts(channels, &chunk.infos, rectangle);
+    if byte_size != expected_byte_size {
+        return Err(Error::invalid("DWA decoded size mismatch"));
     }
 
-    let [unknown_section, ac_section, dc_section, rle_section] = split_sections(input, &header)?;
-
-    let unknown_planar = decode_unknown_section(unknown_section, &header)?;
-    let ac_packed = decode_ac_section(ac_section, &header)?;
-    let dc_packed = decode_dc_section(dc_section, &header)?;
-    let rle_planar = decode_rle_section(rle_section, &header)?;
-
-    let unknown_bytes =
-        split_planar_channels(&channel_infos, CompressorScheme::Unknown, &unknown_planar)?;
-    let rle_bytes: Vec<Vec<u8>> =
-        split_planar_channels(&channel_infos, CompressorScheme::Rle, &rle_planar)?
-            .into_iter()
-            .zip(&channel_infos)
-            .map(|(planar, info)| interleave_byte_planes(&planar, info.bytes_per_sample))
-            .collect();
-
-    let lossy_samples = decode_lossy_channels(&channel_infos, &csc_groups, &ac_packed, &dc_packed)?;
-
-    let out = write_scanlines(
-        channels,
-        &channel_infos,
-        rectangle,
-        &lossy_samples,
-        &unknown_bytes,
-        &rle_bytes,
-        expected_byte_size,
-    )?;
+    let mut out = vec![0u8; expected_byte_size];
+    chunk.decode_lines(|channel, y, samples| {
+        // A subsampled channel can have one line less than its rounded height.
+        if let Some(&start) = starts[channel].get(y) {
+            let info = &chunk.infos[channel];
+            write_line(samples, &mut out[start..][..info.width * info.bytes_per_sample]);
+        }
+    })?;
 
     crate::compression::convert_little_endian_to_current(out, channels, rectangle)
+}
+
+/// One decoded line of one channel, in the sample type of that channel.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LineSamples<'l> {
+    /// The bits of `f16` samples, in native byte order.
+    Half(&'l [u16]),
+
+    /// Little-endian samples of any type.
+    Bytes(&'l [u8]),
+
+    /// Little-endian samples of any type, split into their bytes: first the
+    /// lowest byte of every sample, then the next. Samples of two bytes leave
+    /// the last two slices empty.
+    BytePlanes([&'l [u8]; 4]),
+}
+
+/// Decompress a chunk without assembling it: `line` takes each line of each
+/// channel exactly once, as it is decoded, and can write it right where it
+/// belongs. Its arguments are the index of the channel in the list, the line
+/// within the chunk (counting only the lines a subsampled channel has), and the
+/// samples.
+///
+/// The lines of one channel come in ascending order. The channels do not come
+/// one after the other, and their order is not specified. When this returns an
+/// error, some lines may have been handed out already.
+///
+/// This needs much less memory than [`decompress`], and touches it less, which
+/// matters where many chunks are decompressed at once: a 256-line DWAB chunk
+/// does not fit any cache, so that memory bandwidth becomes the limit.
+pub fn decompress_lines(
+    channels: &ChannelList,
+    compressed_le: &[u8],
+    rectangle: IntegerBounds,
+    expected_byte_size: usize,
+    mut line: impl FnMut(usize, usize, LineSamples<'_>),
+) -> Result<()> {
+    // Empty chunks are black, and the writer stores chunks raw when compression
+    // would not have helped. Neither has a header or rules.
+    if compressed_le.is_empty() || compressed_le.len() == expected_byte_size {
+        let (infos, _) = classify_channels(channels, rectangle, &[]);
+        let (starts, byte_size) = line_starts(channels, &infos, rectangle);
+        if byte_size != expected_byte_size {
+            return Err(Error::invalid("DWA decoded size mismatch"));
+        }
+
+        for (channel, (info, starts)) in infos.iter().zip(&starts).enumerate() {
+            let length = info.width * info.bytes_per_sample;
+            let black = vec![0u8; if compressed_le.is_empty() { length } else { 0 }];
+            for (y, &start) in starts.iter().enumerate() {
+                let bytes = compressed_le.get(start..start + length).unwrap_or(&black);
+                line(channel, y, LineSamples::Bytes(bytes));
+            }
+        }
+        return Ok(());
+    }
+
+    let chunk = Chunk::parse(channels, compressed_le, rectangle)?;
+    let (starts, byte_size) = line_starts(channels, &chunk.infos, rectangle);
+    if byte_size != expected_byte_size {
+        return Err(Error::invalid("DWA decoded size mismatch"));
+    }
+
+    chunk.decode_lines(|channel, y, samples| {
+        if y < starts[channel].len() {
+            line(channel, y, samples);
+        }
+    })
+}
+
+/// A chunk split into its sections, before any of them is decompressed.
+struct Chunk<'d> {
+    header: DwaHeader,
+    infos: Vec<ChannelInfo>,
+    csc_groups: Vec<[usize; 3]>,
+    sections: [&'d [u8]; 4],
+}
+
+impl<'d> Chunk<'d> {
+    fn parse(
+        channels: &ChannelList,
+        compressed_le: &'d [u8],
+        rectangle: IntegerBounds,
+    ) -> Result<Self> {
+        let mut input = compressed_le;
+        let header = DwaHeader::parse(&mut input)?;
+
+        let rules = if header.version < 2 {
+            legacy_channel_rules()
+        } else {
+            parse_channel_rules(&mut input)?
+        };
+
+        let (infos, csc_groups) = classify_channels(channels, rectangle, &rules);
+
+        if infos.iter().any(|info| {
+            info.scheme == CompressorScheme::LossyDct && info.sample_type == SampleType::U32
+        }) {
+            return Err(Error::unsupported("DWA lossy DCT compression of u32 channels"));
+        }
+
+        let sections = split_sections(input, &header)?;
+        Ok(Self {
+            header,
+            infos,
+            csc_groups,
+            sections,
+        })
+    }
+
+    /// Hand every line of every channel to `line`, as many as the rounded
+    /// height of the channel.
+    fn decode_lines(&self, mut line: impl FnMut(usize, usize, LineSamples<'_>)) -> Result<()> {
+        let Self {
+            header,
+            infos,
+            csc_groups,
+            sections,
+        } = self;
+        let [unknown_section, ac_section, dc_section, rle_section] = *sections;
+
+        let unknown_planar = decode_unknown_section(unknown_section, header)?;
+        let ac_packed = decode_ac_section(ac_section, header)?;
+        let dc_packed = decode_dc_section(dc_section, header)?;
+        let rle_planar = decode_rle_section(rle_section, header)?;
+
+        let unknown = split_planar_channels(infos, CompressorScheme::Unknown, &unknown_planar)?;
+        let rle = split_planar_channels(infos, CompressorScheme::Rle, &rle_planar)?;
+
+        // The lines of the lossless channels are handed out next to those of the
+        // first lossy group: the caller likely writes them to the same place,
+        // which is then still in cache.
+        let mut stored_lines = 0..infos.iter().map(|info| info.height).max().unwrap_or(0);
+        let mut stored_until = |end: usize, line: &mut dyn FnMut(usize, usize, LineSamples<'_>)| {
+            while stored_lines.start < end.min(stored_lines.end) {
+                let y = stored_lines.start;
+                stored_lines.start += 1;
+
+                for (channel, info) in infos.iter().enumerate().filter(|(_, info)| y < info.height)
+                {
+                    match info.scheme {
+                        CompressorScheme::LossyDct => {}
+                        CompressorScheme::Unknown => {
+                            let length = info.width * info.bytes_per_sample;
+                            let bytes = &unknown[channel][y * length..][..length];
+                            line(channel, y, LineSamples::Bytes(bytes));
+                        }
+                        CompressorScheme::Rle => {
+                            let planes = byte_plane_line(rle[channel], info, y);
+                            line(channel, y, LineSamples::BytePlanes(planes));
+                        }
+                    }
+                }
+            }
+        };
+
+        let mut float_line = Vec::new();
+        decode_lossy_channels(infos, csc_groups, &ac_packed, &dc_packed, |group, lines, strips| {
+            for (&channel, strip) in group.iter().zip(strips) {
+                let info = &infos[channel];
+                for (y, samples) in lines.clone().zip(strip.chunks_exact(info.width.max(1))) {
+                    if info.sample_type == SampleType::F32 {
+                        widen_line(samples, &mut float_line);
+                        line(channel, y, LineSamples::Bytes(&float_line));
+                    } else {
+                        line(channel, y, LineSamples::Half(samples));
+                    }
+                }
+            }
+            stored_until(lines.end, &mut line);
+        })?;
+
+        stored_until(usize::MAX, &mut line);
+        Ok(())
+    }
+}
+
+/// The bits of `f16` samples as little-endian `f32` samples.
+fn widen_line(samples: &[u16], float_line: &mut Vec<u8>) {
+    // Convert in batches, which uses F16C where the CPU has it.
+    let mut floats = [0.0f32; 64];
+    float_line.clear();
+
+    for samples in samples.chunks(floats.len()) {
+        let floats = &mut floats[..samples.len()];
+        samples.reinterpret_cast::<f16>().convert_to_f32_slice(floats);
+        float_line.extend(floats.iter().flat_map(|sample| sample.to_le_bytes()));
+    }
 }

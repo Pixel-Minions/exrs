@@ -3,6 +3,8 @@
 // Y'CbCr <-> R'G'B' color-space conversion the RGB triplets are transformed
 // with (the modified 709 coefficients from OpenEXRCore internal_dwa_simd.h).
 
+use std::ops::Range;
+
 use half::{f16, slice::HalfFloatSliceExt};
 
 use super::{discrete_cosine_transform, ChannelInfo, CompressorScheme};
@@ -283,37 +285,39 @@ impl<'v> PackedStream<'v> {
 /// Decode all LOSSY_DCT channels: first every CSC group, then the
 /// standalone channels, both in channel order - the order in which the
 /// encoder appended them to the shared AC/DC streams.
+///
+/// Each group is handed to `strip` one row of 8x8 blocks at a time: the group's
+/// channels, the lines of the chunk the strip covers, and the half samples of
+/// those lines for each of the channels, one line after the other. The buffers
+/// are reused for the next strip.
 pub(super) fn decode_lossy_channels(
     infos: &[ChannelInfo],
     csc_groups: &[[usize; 3]],
     ac_packed: &[u16],
     dc_packed: &[u16],
-) -> Result<Vec<Vec<f16>>> {
+    mut strip: impl FnMut(&[usize], Range<usize>, &[Vec<u16>]),
+) -> Result<()> {
     // Decode CSC triplets first, then standalone lossy channels. The shared
     // AC/DC cursors advance in the same order the encoder wrote them.
     let mut ac = PackedStream::new(ac_packed);
     let mut dc = PackedStream::new(dc_packed);
 
-    let mut samples: Vec<Vec<f16>> = vec![vec![]; infos.len()];
     let mut grouped = vec![false; infos.len()];
 
     for &group in csc_groups {
         // all three channels have identical sampling, hence identical size
         let info = &infos[group[0]];
-        let mut decoded: [Vec<f16>; 3] =
-            std::array::from_fn(|_| vec![f16::ZERO; info.width * info.height]);
-
         decode_lossy_dct_group(
             &mut ac,
             &mut dc,
             info.width,
             info.height,
             Some(to_linear_table()),
-            &mut decoded,
+            group.len(),
+            |lines, samples| strip(&group, lines, samples),
         )?;
 
-        for (&channel, channel_samples) in group.iter().zip(decoded) {
-            samples[channel] = channel_samples;
+        for &channel in &group {
             grouped[channel] = true;
         }
     }
@@ -322,29 +326,34 @@ pub(super) fn decode_lossy_channels(
         if grouped[index] || info.scheme != CompressorScheme::LossyDct {
             continue;
         }
-        let mut decoded = [vec![f16::ZERO; info.width * info.height]];
         let to_linear = (!info.quantize_linearly).then(to_linear_table);
-        decode_lossy_dct_group(&mut ac, &mut dc, info.width, info.height, to_linear, &mut decoded)?;
-
-        let [channel_samples] = decoded;
-        samples[index] = channel_samples;
+        decode_lossy_dct_group(
+            &mut ac,
+            &mut dc,
+            info.width,
+            info.height,
+            to_linear,
+            1,
+            |lines, samples| strip(&[index], lines, samples),
+        )?;
     }
 
-    Ok(samples)
+    Ok(())
 }
 
-/// Decode one standalone channel (decoded.len() == 1) or one CSC'd R/G/B
-/// triplet (decoded.len() == 3): per 8x8 block and component, read the
-/// DC value, un-RLE the AC values, inverse-DCT
+/// Decode one standalone channel (components == 1) or one CSC'd R/G/B
+/// triplet (components == 3): per 8x8 block and component, read the
+/// DC value, un-RLE the AC values, inverse-DCT. `strip` takes the lines of
+/// each row of blocks as soon as they are decoded.
 fn decode_lossy_dct_group(
     ac: &mut PackedStream<'_>,
     dc: &mut PackedStream<'_>,
     width: usize,
     height: usize,
     to_linear: Option<&[u16; 65536]>,
-    decoded: &mut [Vec<f16>],
+    components: usize,
+    mut strip: impl FnMut(Range<usize>, &[Vec<u16>]),
 ) -> Result<()> {
-    let components = decoded.len();
     let blocks_x = (width + 7) / 8;
     let blocks_y = (height + 7) / 8;
     let block_count = blocks_x * blocks_y;
@@ -353,7 +362,9 @@ fn decode_lossy_dct_group(
     // batch the inverse DCT over that row. Buffering the whole group instead
     // needs 768 bytes per block: 12 MiB for a 4096x256 DWAB chunk, which
     // does not stay in cache, and decoding several chunks at once then
-    // becomes bound by memory bandwidth.
+    // becomes bound by memory bandwidth. The same goes for the samples: only
+    // the lines of one row of blocks are held.
+    let mut decoded: Vec<Vec<u16>> = vec![vec![0; width * 8]; components];
     let mut dct_blocks: Vec<[[f32; 64]; 3]> = vec![[[0.0f32; 64]; 3]; blocks_x];
     let mut needs_inverse_dct: Vec<[bool; 3]> = vec![[false; 3]; blocks_x];
 
@@ -396,6 +407,8 @@ fn decode_lossy_dct_group(
                 .filter_map(|(block, &needed)| needed.then_some(block)),
         );
 
+        let lines = block_y * 8..height.min(block_y * 8 + 8);
+
         for block_x in 0..blocks_x {
             let dct_blocks = &mut dct_blocks[block_x];
 
@@ -412,22 +425,25 @@ fn decode_lossy_dct_group(
             // Convert nonlinear DCT output back to linear half values and crop
             // the edges to the actual image extent. Half conversion is in bulk,
             // which uses F16C where the CPU has it.
-            let (x0, y0) = (block_x * 8, block_y * 8);
+            let x0 = block_x * 8;
             let block_width = (width - x0).min(8);
             for (component, output) in decoded.iter_mut().enumerate() {
                 let mut nonlinear = [f16::ZERO; 64];
                 nonlinear.convert_from_f32_slice(&dct_blocks[component]);
+                let samples: &mut [u16] = nonlinear.reinterpret_cast_mut();
                 if let Some(to_linear) = to_linear {
-                    for value in &mut nonlinear {
-                        *value = f16::from_bits(to_linear[value.to_bits() as usize]);
+                    for value in &mut *samples {
+                        *value = to_linear[*value as usize];
                     }
                 }
-                for (row, y) in nonlinear.chunks_exact(8).zip(y0..height.min(y0 + 8)) {
-                    let start = y * width + x0;
+                for (row, line) in samples.chunks_exact(8).zip(0..lines.len()) {
+                    let start = line * width + x0;
                     output[start..start + block_width].copy_from_slice(&row[..block_width]);
                 }
             }
         }
+
+        strip(lines, &decoded);
     }
 
     dc.advance(components * block_count);
